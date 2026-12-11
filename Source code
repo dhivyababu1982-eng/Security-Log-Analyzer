@@ -1,0 +1,83 @@
+#!/usr/bin/env python3
+"""Security Log Analyzer"""
+import argparse
+import csv
+import json
+import re
+import sys
+from collections import Counter, defaultdict
+from urllib.parse import unquote
+
+SSH_FAILED = re.compile(
+    r"(?P<ts>\w{3}\s+\d+\s[\d:]+).*sshd.*Failed password for "
+    r"(?:invalid user )?(?P<user>\S+) from (?P<ip>\d{1,3}(?:\.\d{1,3}){3})"
+)
+SSH_ACCEPTED = re.compile(
+    r"(?P<ts>\w{3}\s+\d+\s[\d:]+).*sshd.*Accepted \w+ for "
+    r"(?P<user>\S+) from (?P<ip>\d{1,3}(?:\.\d{1,3}){3})"
+)
+WEB_LINE = re.compile(
+    r'(?P<ip>\d{1,3}(?:\.\d{1,3}){3}) \S+ \S+ \[(?P<ts>[^\]]+)\] '
+    r'"(?P<method>[A-Z]+) (?P<path>\S+)[^"]*" (?P<status>\d{3}) (?P<size>\S+)'
+)
+
+ATTACK_PATTERNS = {
+    "SQL Injection": re.compile(
+        r"(union\s+select|or\s+1\s*=\s*1|'\s*or\s*'|sleep\(|"
+        r"information_schema|drop\s+table|--\s|;\s*select)", re.I),
+    "XSS": re.compile(r"(<script|javascript:|onerror\s*=|onload\s*=|<img[^>]+src)", re.I),
+    "Path Traversal": re.compile(r"(\.\./|\.\.\\|/etc/passwd|/etc/shadow|boot\.ini)", re.I),
+}
+SCANNER_PATHS = (
+    "/wp-login.php", "/phpmyadmin", "/.env", "/.git", "/admin", "/xmlrpc.php",
+    "/server-status", "/config.php", "/shell", "/cgi-bin/",
+)
+
+BRUTE_FORCE_THRESHOLD = 5
+SPRAY_USER_THRESHOLD = 4
+NOT_FOUND_THRESHOLD = 10
+SEVERITY_ORDER = {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}
+
+
+def finding(severity, category, source_ip, detail):
+    return {"severity": severity, "category": category,
+            "source_ip": source_ip, "detail": detail}
+
+
+def analyze_ssh(lines, brute_threshold=BRUTE_FORCE_THRESHOLD,
+                spray_threshold=SPRAY_USER_THRESHOLD):
+    failed = Counter()
+    users_tried = defaultdict(set)
+    accepted = []
+    events = []
+
+    for line in lines:
+        m = SSH_FAILED.search(line)
+        if m:
+            ip, user = m["ip"], m["user"]
+            failed[ip] += 1
+            users_tried[ip].add(user)
+            events.append(("fail", ip, user))
+            continue
+        m = SSH_ACCEPTED.search(line)
+        if m:
+            accepted.append((m["ip"], m["user"]))
+            events.append(("ok", m["ip"], m["user"]))
+
+    results = []
+    for ip, count in failed.items():
+        if count >= brute_threshold:
+            results.append(finding("HIGH", "SSH Brute Force", ip,
+                                   f"{count} failed logins"))
+        if len(users_tried[ip]) >= spray_threshold:
+            results.append(finding(
+                "MEDIUM", "Password Spraying", ip,
+                f"{len(users_tried[ip])} different usernames tried: "
+                f"{', '.join(sorted(users_tried[ip]))}"))
+
+    seen_fail = Counter()
+    flagged = set()
+    for kind, ip, user in events:
+        if kind == "fail":
+            seen_fail[ip] += 1
+        elif seen_fail[ip] >= brute_threshold and (ip, user) not in flagged:
